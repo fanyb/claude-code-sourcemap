@@ -1,0 +1,1172 @@
+{
+  "version": "1.0.0",
+  "project": {
+    "name": "claude-code (reconstructed source, v2.1.88)",
+    "languages": ["typescript", "javascript", "markdown"],
+    "frameworks": ["React", "Ink"],
+    "description": "claude-code 是一个基于终端的 AI 编程 agent：采用 React + Ink 构建的 TUI REPL，与 Anthropic API 通信驱动多轮对话主循环，运行 Bash/文件编辑/搜索/MCP 等工具，执行 slash 命令，管理 git 工作流，并协调本地与远程的多 agent 协同模式。本图聚焦于该产品为开发者提供的业务能力。",
+    "analyzedAt": "2026-06-09T07:59:47.787Z",
+    "gitCommitHash": "c03fc512518781ddb22162ef7dfbb0f48f28f27a"
+  },
+  "nodes": [
+    {
+      "id": "domain:repl-conversation",
+      "type": "domain",
+      "name": "会话与 REPL 交互",
+      "summary": "负责终端交互式会话的全生命周期：解析 CLI 参数启动 REPL 或 headless 模式，渲染基于 React + Ink 的 TUI，接收用户 prompt，并支持历史会话的恢复与续接。是开发者与 agent 对话的入口与承载层。",
+      "tags": ["repl", "tui", "ink", "session", "entrypoint"],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": ["REPL 会话", "PromptInput", "会话历史(JSONL)", "AppState", "输入模式"],
+        "businessRules": [
+          "启动时需先加载设置、运行迁移并预取系统上下文，再进入 REPL 或 headless 查询",
+          "resume 时须从 JSONL 会话日志反序列化消息、迁移旧版附件并检测回合中断后重建状态",
+          "输入模式（bash、记忆、普通）由前缀字符决定并影响后续处理路径"
+        ],
+        "crossDomainInteractions": [
+          "将用户 prompt 与 slash 命令分发给 Agent 主循环与 Slash 命令域",
+          "依赖认证与配置域提供的登录态与 settings 才能启动"
+        ]
+      }
+    },
+    {
+      "id": "domain:agent-loop",
+      "type": "domain",
+      "name": "Agent 查询主循环与工具执行",
+      "summary": "agent 的核心运行时：QueryEngine 封装与 Anthropic API 的多轮对话循环，累计用量并管理会话与模型；toolExecution 管线在每轮中检查权限、调用工具并将结果回灌对话。是驱动整个 agent 行为的中枢。",
+      "tags": ["agent", "query-engine", "tool-execution", "anthropic-api", "main-loop"],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": ["QueryEngine", "Tool", "Task", "对话回合(turn)", "模型/推理 effort"],
+        "businessRules": [
+          "每个工具调用在执行前必须经过权限检查，未授权则进入权限请求流程",
+          "turn 结束时触发 Stop hook 串联自动记忆提取、autoDream 与建议生成等收尾",
+          "对话循环须累计 token 用量并支持中断与会话/模型切换"
+        ],
+        "crossDomainInteractions": [
+          "调用工具生态域中的 Bash/文件/搜索/MCP 等具体工具实现",
+          "在工具执行前委托权限与安全域做授权判定",
+          "上下文超限时触发上下文管理与压缩域执行 compact"
+        ]
+      }
+    },
+    {
+      "id": "domain:permission-security",
+      "type": "domain",
+      "name": "权限与安全",
+      "summary": "对工具调用尤其是 Bash 与文件读写进行授权判定与安全校验：基于规则前缀匹配、sandbox 自动放行与命令分类器决定是否放行，检测危险/注入命令，并通过权限对话框收集用户的一次性、会话级或拒绝决策。",
+      "tags": ["permission", "security", "sandbox", "approval", "bash-security"],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": ["权限规则", "权限模式", "sandbox 配置", "权限对话框", "信任设备"],
+        "businessRules": [
+          "Bash 命令需按当前权限模式校验，并对危险模式、注入、混淆 flag 等攻击向量做安全检测",
+          "文件写入类工具须向用户展示 diff 并经权限对话框确认后方可执行",
+          "权限决策分为一次性、会话级与拒绝三类，并记录分析事件"
+        ],
+        "crossDomainInteractions": [
+          "为 Agent 主循环的每次工具执行提供授权门控",
+          "在远程会话与多 agent 模式下经 bridge / coordinator 中继权限请求"
+        ]
+      }
+    },
+    {
+      "id": "domain:tool-ecosystem",
+      "type": "domain",
+      "name": "工具生态(文件/Bash/搜索/MCP)",
+      "summary": "agent 可调用的工具集合：Bash 命令执行、文件读写编辑、Glob/Grep 搜索，以及通过 MCP 协议接入的外部资源与工具。每个工具包含 schema、执行逻辑、权限集成与 TUI 渲染。",
+      "tags": ["tool", "bash", "file-edit", "grep", "mcp"],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": ["BashTool", "FileRead/Write/Edit Tool", "Grep/Glob Tool", "MCP server", "MCP resource"],
+        "businessRules": [
+          "Bash 工具集成 sandbox、sed 编辑解析、命令分类与安全校验后才执行 shell 命令",
+          "MCP server 支持 stdio/SSE/HTTP 等传输类型并按 scope 配置接入",
+          "MCP channel 入站消息须包裹为 <channel> 标签注入对话并经权限门控"
+        ],
+        "crossDomainInteractions": [
+          "由 Agent 主循环的 toolExecution 管线统一调度执行",
+          "工具执行前依赖权限与安全域授权",
+          "MCP 接入依赖认证与配置域的 OAuth 鉴权"
+        ]
+      }
+    },
+    {
+      "id": "domain:slash-commands",
+      "type": "domain",
+      "name": "Slash 命令系统",
+      "summary": "REPL 中以 / 触发的内置命令体系：解析命令文本拆分命令名与参数，查找并执行对应命令（含 forked 执行），覆盖会话清理、压缩、上下文查看、记忆管理、模型切换、登录登出与 GitHub 集成等大量内置命令。",
+      "tags": ["slash-command", "command", "repl", "command-parser"],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entities": ["slash command 定义", "命令参数", "命令注册表", "immediate command"],
+        "businessRules": [
+          "用户输入以 / 开头时由 processSlashCommand 解析、查找并执行，生成对应消息流",
+          "部分命令为 immediate command 立即执行（如 /model），其余产出消息进入对话",
+          "命令可延迟加载，描述可按当前认证态动态生成（如 /login）"
+        ],
+        "crossDomainInteractions": [
+          "由会话与 REPL 交互域分发用户输入触发",
+          "/login /logout 委托认证与配置域，/compact /context /memory 委托上下文管理域",
+          "/install-github-app 等命令驱动 git 工作流域"
+        ]
+      }
+    },
+    {
+      "id": "domain:multi-agent-remote",
+      "type": "domain",
+      "name": "多智能体与远程会话",
+      "summary": "支撑多 agent 协同与远程会话桥接：coordinator 协调子任务、in-process teammate 与本地/远程子 agent 任务的生命周期管理，以及通过 WebSocket bridge 将本地 REPL 接入远程 sessions 服务并中继权限。",
+      "tags": ["multi-agent", "coordinator", "teammate", "remote-session", "bridge"],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": ["coordinator", "teammate", "LocalAgentTask / RemoteAgentTask", "RemoteSessionManager", "REPL bridge"],
+        "businessRules": [
+          "启动后台远程会话须满足 Claude.ai 登录、git 仓库与远端、GitHub App 安装与 token 同步等前置条件",
+          "远程会话经 WebSocket 收发消息、处理控制与权限请求并支持重连",
+          "coordinator 模式下工具调用的批准决策委派给 coordinator 流程"
+        ],
+        "crossDomainInteractions": [
+          "复用 Agent 主循环驱动每个子 agent 的对话",
+          "经 bridge 将远程权限请求中继回权限与安全域",
+          "远程会话资格依赖 git 工作流域的仓库与 GitHub App 状态"
+        ]
+      }
+    },
+    {
+      "id": "domain:context-management",
+      "type": "domain",
+      "name": "上下文管理与记忆",
+      "summary": "管理对话上下文窗口与跨会话记忆：对会话历史执行压缩(compact)、可视化上下文占用与建议、维护 CLAUDE.md 记忆文件，并在团队间双向同步记忆条目（含同步前的密钥脱敏）。",
+      "tags": ["context", "compact", "memory", "team-memory", "claude-md"],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entities": ["上下文窗口", "CompactSummary", "CLAUDE.md 记忆", "团队记忆同步", "memdir"],
+        "businessRules": [
+          "/compact 触发会话历史压缩并生成压缩摘要展示",
+          "团队记忆同步前须经密钥扫描器检测并脱敏敏感凭证",
+          "上下文占用按来源分组可视化并据此给出建议"
+        ],
+        "crossDomainInteractions": [
+          "在 Agent 主循环 turn 收尾时被自动记忆提取与 autoDream 触发",
+          "/compact /context /memory 命令由 Slash 命令系统域路由进入"
+        ]
+      }
+    },
+    {
+      "id": "domain:plugin-skill",
+      "type": "domain",
+      "name": "插件与技能扩展",
+      "summary": "通过插件与 skill 扩展 agent 能力边界：从 marketplace 浏览、发现、安装、启停与更新插件，加载插件提供的 agents/commands/hooks/MCP/LSP 集成，并将内置 skill 转换为可调用命令。安装第三方插件前展示信任警告。",
+      "tags": ["plugin", "skill", "marketplace", "lsp", "extension"],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entities": ["plugin", "marketplace", "skill", "内置插件注册表", "LSP server 配置"],
+        "businessRules": [
+          "安装第三方插件前须展示信任警告提示并由用户确认",
+          "启用插件时同步其 agents、commands、hooks、MCP 与 LSP 集成到应用状态",
+          "内置 skill 定义可转换为 slash command 供调用"
+        ],
+        "crossDomainInteractions": [
+          "插件注入的命令进入 Slash 命令系统域",
+          "插件提供的 MCP server 与 LSP 接入工具生态域",
+          "插件配置读写依赖认证与配置域的 settings"
+        ]
+      }
+    },
+    {
+      "id": "domain:auth-config",
+      "type": "domain",
+      "name": "认证与配置",
+      "summary": "管理用户身份认证与运行时配置：通过 OAuth(PKCE) 完成 Claude.ai / Console 登录、令牌交换刷新与 API key 创建，处理登出与凭证清理，并维护分层 settings、配置迁移与受管设置的安全检查。",
+      "tags": ["auth", "oauth", "config", "settings", "login"],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": ["OAuth token / API key", "ClaudeAuthProvider", "settings 文件", "受管设置", "迁移脚本"],
+        "businessRules": [
+          "OAuth 登录采用 PKCE：生成 code verifier/challenge/state，经本地回调监听器接收授权码完成令牌交换",
+          "启动时运行一次性配置迁移将旧配置项整合进 settings",
+          "受管设置须经安全检查识别潜在危险设置项并由对话框处理"
+        ],
+        "crossDomainInteractions": [
+          "为会话与 REPL 交互域提供启动所需的登录态与配置",
+          "为工具生态域的 MCP 接入提供 OAuth 鉴权能力",
+          "为多智能体与远程会话域的远程资格校验提供 Claude.ai 登录态"
+        ]
+      }
+    },
+    {
+      "id": "domain:git-workflow",
+      "type": "domain",
+      "name": "git 工作流",
+      "summary": "封装 agent 的 git 能力与 GitHub 集成：定位仓库根、查询分支/HEAD/remote/状态、stash 与仓库状态保存，解析 .git/config 与文件系统，并通过向导完成 GitHub App 安装与 Actions workflow 配置。",
+      "tags": ["git", "github", "workflow", "version-control"],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entities": ["git 仓库", "分支/HEAD/remote", "gitignore 规则", "GitHub App", "Actions workflow"],
+        "businessRules": [
+          "git 信息可直接读取 .git 文件系统绕过子进程，并经 fs.watch 在 HEAD/ref 变化时失效缓存",
+          "install-github-app 向导按步骤检测 gh 认证、选择仓库、OAuth 授权并写入 workflow 与仓库 secret",
+          "提交/PR 相关操作通过 Bash 工具按其专门指引执行"
+        ],
+        "crossDomainInteractions": [
+          "为多智能体与远程会话域提供远程资格所需的仓库与 GitHub App 状态",
+          "git/GitHub 命令经工具生态域的 Bash 工具执行",
+          "/install-github-app 等命令由 Slash 命令系统域触发"
+        ]
+      }
+    },
+
+    {
+      "id": "flow:start-repl-session",
+      "type": "flow",
+      "name": "启动 REPL 会话",
+      "summary": "从 CLI 调用解析参数、加载设置与迁移、预取系统上下文并初始化工具/插件/skill，最终启动交互式 REPL 或 headless 查询。",
+      "tags": ["repl", "bootstrap", "startup"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "cli 主入口 main.tsx", "entryType": "cli" }
+    },
+    {
+      "id": "flow:resume-conversation",
+      "type": "flow",
+      "name": "恢复历史会话",
+      "summary": "展示历史会话列表供用户选择，从 JSONL 日志反序列化消息、迁移旧版附件并检测回合中断，重建技能状态与文件历史后续接对话。",
+      "tags": ["session", "resume", "recovery"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "ResumeConversation 界面 / --resume", "entryType": "manual" }
+    },
+    {
+      "id": "flow:submit-user-prompt",
+      "type": "flow",
+      "name": "提交用户输入",
+      "summary": "在 PromptInput 中按当前输入模式接收用户文本，区分普通 prompt 与 slash 命令并分发到对应处理路径。",
+      "tags": ["prompt", "input", "dispatch"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "PromptInput 提交", "entryType": "manual" }
+    },
+
+    {
+      "id": "flow:agent-query-turn",
+      "type": "flow",
+      "name": "Agent 对话回合",
+      "summary": "QueryEngine 向 Anthropic API 提交消息并流式接收响应，解析工具调用、执行工具、回灌结果并循环，直至产出最终回答，期间累计用量并支持中断。",
+      "tags": ["query-engine", "agent-loop", "anthropic-api"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "QueryEngine.query()", "entryType": "event" }
+    },
+    {
+      "id": "flow:execute-tool-call",
+      "type": "flow",
+      "name": "执行工具调用",
+      "summary": "toolExecution 管线对单次工具调用做权限检查、调用工具实现、处理 MCP 连接与错误分类，并将结果转为 OTel 遥测后回传对话。",
+      "tags": ["tool-execution", "streaming", "telemetry"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "services/tools/toolExecution.ts", "entryType": "event" }
+    },
+    {
+      "id": "flow:turn-stop-hooks",
+      "type": "flow",
+      "name": "回合收尾 Stop hook",
+      "summary": "在 turn 结束时触发 Stop hook，串联自动记忆提取、autoDream 与 prompt 建议生成等收尾服务。",
+      "tags": ["hook", "turn-end", "memory"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "query/stopHooks.ts", "entryType": "event" }
+    },
+
+    {
+      "id": "flow:authorize-bash-command",
+      "type": "flow",
+      "name": "授权 Bash 命令",
+      "summary": "对 Bash 命令按权限模式校验、做安全检测与只读判定，基于规则前缀匹配与 sandbox 自动放行决定授权，必要时收集用户决策。",
+      "tags": ["bash-security", "permission", "sandbox"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "tools/BashTool/bashPermissions.ts", "entryType": "event" }
+    },
+    {
+      "id": "flow:file-write-permission",
+      "type": "flow",
+      "name": "文件写入权限请求",
+      "summary": "文件读写类工具触发权限请求，读取原文件内容生成写入 diff，经文件权限对话框由用户做一次性/会话级/拒绝决策。",
+      "tags": ["permission", "file-write", "diff"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "FilesystemPermissionRequest 组件", "entryType": "event" }
+    },
+
+    {
+      "id": "flow:run-bash-tool",
+      "type": "flow",
+      "name": "运行 Bash 工具",
+      "summary": "BashTool 定义 schema 并执行 shell 命令，集成 sandbox、sed 编辑解析、命令分类与安全校验，并渲染进度与结果 UI。",
+      "tags": ["bash", "tool", "shell"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "tools/BashTool/BashTool.tsx", "entryType": "event" }
+    },
+    {
+      "id": "flow:connect-mcp-server",
+      "type": "flow",
+      "name": "接入 MCP server",
+      "summary": "通过 mcp add 注册 stdio/SSE/HTTP 等传输类型的 MCP server 到指定 scope，完成 OAuth 鉴权并监控连通性，暴露其 tool 与 resource。",
+      "tags": ["mcp", "server", "oauth"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "mcp add / cli/handlers/mcp.tsx", "entryType": "cli" }
+    },
+    {
+      "id": "flow:search-codebase",
+      "type": "flow",
+      "name": "搜索代码库",
+      "summary": "通过 Grep/Glob 工具按模式匹配文件与内容，汇总搜索结果摘要并在 TUI 中展示。",
+      "tags": ["grep", "glob", "search"],
+      "complexity": "simple",
+      "domainMeta": { "entryPoint": "GrepTool / GlobTool", "entryType": "event" }
+    },
+
+    {
+      "id": "flow:dispatch-slash-command",
+      "type": "flow",
+      "name": "分发执行 Slash 命令",
+      "summary": "解析 slash command 文本拆分命令名与参数，查找命令并执行（含 forked 执行），生成对应消息流。",
+      "tags": ["slash-command", "parse", "dispatch"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "processUserInput/processSlashCommand.tsx", "entryType": "manual" }
+    },
+
+    {
+      "id": "flow:spawn-subagent-task",
+      "type": "flow",
+      "name": "派发子 agent 任务",
+      "summary": "通过 TaskCreate 在任务系统创建子任务，注册前台/后台本地或远程 agent，跟踪进度、排队通知并在完成时收尾。",
+      "tags": ["multi-agent", "task", "teammate"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "TaskCreate 工具 / LocalAgentTask", "entryType": "event" }
+    },
+    {
+      "id": "flow:remote-session-bridge",
+      "type": "flow",
+      "name": "远程会话桥接",
+      "summary": "校验远程会话前置条件，经 WebSocket 建立 sessions 连接，初始化 REPL bridge 收发消息、处理控制与权限请求并支持重连。",
+      "tags": ["remote-session", "bridge", "websocket"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "RemoteSessionManager / initReplBridge", "entryType": "event" }
+    },
+
+    {
+      "id": "flow:compact-conversation",
+      "type": "flow",
+      "name": "压缩会话上下文",
+      "summary": "/compact 触发会话历史压缩，生成压缩摘要并在 REPL 中展示，释放上下文窗口占用。",
+      "tags": ["compact", "context", "summary"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "/compact", "entryType": "manual" }
+    },
+    {
+      "id": "flow:sync-team-memory",
+      "type": "flow",
+      "name": "同步团队记忆",
+      "summary": "监听本地记忆文件变更，经密钥扫描脱敏后将记忆条目增量推送至远程并拉取远端变更，实现双向同步。",
+      "tags": ["team-memory", "sync", "secret-scan"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "services/teamMemorySync/watcher.ts", "entryType": "event" }
+    },
+
+    {
+      "id": "flow:manage-plugins",
+      "type": "flow",
+      "name": "管理插件",
+      "summary": "从 marketplace 浏览与发现插件，安装/启停/更新插件并加载其 agents/commands/hooks/MCP/LSP 集成，安装第三方插件前展示信任警告。",
+      "tags": ["plugin", "marketplace", "install"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "/plugin / ManagePlugins", "entryType": "manual" }
+    },
+
+    {
+      "id": "flow:oauth-login",
+      "type": "flow",
+      "name": "OAuth 登录",
+      "summary": "/login 编排 OAuth(PKCE) 授权：生成 verifier/challenge/state，启动浏览器授权并经本地回调监听器接收授权码，交换令牌并绑定可信设备。",
+      "tags": ["oauth", "login", "pkce"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "/login", "entryType": "manual" }
+    },
+    {
+      "id": "flow:migrate-settings",
+      "type": "flow",
+      "name": "迁移配置",
+      "summary": "启动时运行一次性迁移函数，将 autoUpdates、bypassPermissions、MCP 等旧配置项整合进新的 settings 文件。",
+      "tags": ["settings", "migration", "config"],
+      "complexity": "simple",
+      "domainMeta": { "entryPoint": "migrations/*", "entryType": "event" }
+    },
+
+    {
+      "id": "flow:install-github-app",
+      "type": "flow",
+      "name": "安装 GitHub App",
+      "summary": "/install-github-app 向导按步骤检测 gh 认证、选择仓库、完成 OAuth 授权，并写入 Actions workflow 文件与仓库 secret。",
+      "tags": ["github", "workflow", "install"],
+      "complexity": "complex",
+      "domainMeta": { "entryPoint": "/install-github-app", "entryType": "manual" }
+    },
+    {
+      "id": "flow:inspect-git-status",
+      "type": "flow",
+      "name": "查询 git 仓库状态",
+      "summary": "定位仓库根并查询分支/HEAD/remote 与工作区状态，可直接读取 .git 文件系统并经 fs.watch 在变更时失效缓存。",
+      "tags": ["git", "status", "repo"],
+      "complexity": "moderate",
+      "domainMeta": { "entryPoint": "utils/git.ts", "entryType": "event" }
+    },
+
+    {
+      "id": "step:start-repl-session:parse-args",
+      "type": "step",
+      "name": "解析 CLI 参数",
+      "summary": "CLI 主入口解析命令行参数并按特性开关分派到 REPL、headless、bridge、worktree 等运行路径。",
+      "tags": ["cli", "args"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/entrypoints/cli.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:start-repl-session:load-settings-migrate",
+      "type": "step",
+      "name": "加载设置并运行迁移",
+      "summary": "加载分层 settings 并运行一次性配置迁移，为后续初始化准备配置基础。",
+      "tags": ["settings", "migration"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/main.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:start-repl-session:prefetch-context",
+      "type": "step",
+      "name": "预取系统上下文",
+      "summary": "预取系统上下文并初始化工具、插件与 skill，组装 agent 运行所需的能力集合。",
+      "tags": ["context", "bootstrap"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/main.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:start-repl-session:launch-repl",
+      "type": "step",
+      "name": "启动 REPL 或 headless",
+      "summary": "依据模式启动交互式 REPL 屏幕或执行 headless 查询。",
+      "tags": ["repl", "launch"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/main.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:resume-conversation:list-sessions",
+      "type": "step",
+      "name": "展示历史会话列表",
+      "summary": "会话恢复界面展示历史会话列表供用户选择，支持跨项目恢复与 PR 标识解析。",
+      "tags": ["session", "list"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/screens/ResumeConversation.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:resume-conversation:deserialize-messages",
+      "type": "step",
+      "name": "反序列化会话消息",
+      "summary": "从 JSONL 会话日志反序列化消息并迁移旧版附件类型。",
+      "tags": ["jsonl", "deserialize"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/conversationRecovery.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:resume-conversation:rebuild-state",
+      "type": "step",
+      "name": "检测中断并重建状态",
+      "summary": "检测回合中断并在 resume 时重建技能状态与文件历史。",
+      "tags": ["recovery", "state"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/conversationRecovery.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:submit-user-prompt:detect-mode",
+      "type": "step",
+      "name": "判定输入模式",
+      "summary": "依据前缀字符拼接、解析与判定输入模式（如 bash、记忆、普通）。",
+      "tags": ["input-mode", "prompt"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/components/PromptInput/inputModes.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:submit-user-prompt:route-input",
+      "type": "step",
+      "name": "区分并路由输入",
+      "summary": "区分普通 prompt 与 slash 命令，将输入分发到 Agent 主循环或 slash 命令处理路径。",
+      "tags": ["dispatch", "routing"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/processUserInput/processSlashCommand.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:agent-query-turn:submit-messages",
+      "type": "step",
+      "name": "提交消息至 API",
+      "summary": "QueryEngine 向 Anthropic API 提交对话消息并流式接收响应。",
+      "tags": ["query-engine", "api"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/QueryEngine.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:agent-query-turn:parse-tool-uses",
+      "type": "step",
+      "name": "解析工具调用",
+      "summary": "从模型响应中解析出工具调用请求，准备进入工具执行管线。",
+      "tags": ["tool-use", "parse"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/QueryEngine.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:agent-query-turn:feed-tool-results",
+      "type": "step",
+      "name": "回灌工具结果",
+      "summary": "将工具执行结果回灌入对话并继续下一轮，直至产出最终回答。",
+      "tags": ["tool-result", "loop"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/QueryEngine.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:agent-query-turn:accumulate-usage",
+      "type": "step",
+      "name": "累计用量与中断处理",
+      "summary": "累计 token 用量并处理用户中断、会话与模型管理。",
+      "tags": ["usage", "interrupt"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/QueryEngine.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:execute-tool-call:check-permission",
+      "type": "step",
+      "name": "工具权限检查",
+      "summary": "在调用工具前检查权限，未授权则触发权限请求流程。",
+      "tags": ["permission", "tool"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/tools/toolExecution.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:execute-tool-call:invoke-tool",
+      "type": "step",
+      "name": "流式调用工具",
+      "summary": "StreamingToolExecutor 协调单个工具的流式执行与完成标记，桥接 toolExecution 管线。",
+      "tags": ["streaming", "invoke"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/tools/StreamingToolExecutor.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:execute-tool-call:handle-errors",
+      "type": "step",
+      "name": "处理 MCP 连接与错误",
+      "summary": "处理 MCP 连接与错误分类，保证工具失败时给出可读结果。",
+      "tags": ["mcp", "error"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/tools/toolExecution.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:execute-tool-call:emit-telemetry",
+      "type": "step",
+      "name": "上报执行遥测",
+      "summary": "将工具执行结果转为 OTel 遥测上报。",
+      "tags": ["telemetry", "otel"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/services/tools/toolExecution.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:turn-stop-hooks:extract-memory",
+      "type": "step",
+      "name": "自动记忆提取",
+      "summary": "Stop hook 在 turn 结束时触发自动记忆提取服务。",
+      "tags": ["memory", "hook"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/query/stopHooks.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:turn-stop-hooks:auto-dream",
+      "type": "step",
+      "name": "触发 autoDream",
+      "summary": "串联 autoDream 记忆整合任务作为回合收尾。",
+      "tags": ["dream", "memory"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/query/stopHooks.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:turn-stop-hooks:suggest-prompt",
+      "type": "step",
+      "name": "生成 prompt 建议",
+      "summary": "在收尾阶段生成 prompt suggestion 等后续操作建议。",
+      "tags": ["suggestion", "prompt"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/query/stopHooks.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:authorize-bash-command:mode-validation",
+      "type": "step",
+      "name": "权限模式校验",
+      "summary": "按当前权限模式校验 bash 命令是否允许，并返回该模式下自动放行的命令集合。",
+      "tags": ["permission-mode", "bash"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/tools/BashTool/modeValidation.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:authorize-bash-command:security-check",
+      "type": "step",
+      "name": "命令安全检测",
+      "summary": "检测危险模式、注入、混淆 flag、heredoc/引号失配等大量攻击向量，判断命令是否安全。",
+      "tags": ["security", "injection"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/tools/BashTool/bashSecurity.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:authorize-bash-command:rule-match",
+      "type": "step",
+      "name": "规则匹配授权",
+      "summary": "基于规则前缀匹配、通配、sandbox 自动放行与异步分类器判定命令是否被授权并给出建议规则。",
+      "tags": ["rule-match", "authorize"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/tools/BashTool/bashPermissions.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:file-write-permission:dispatch-request",
+      "type": "step",
+      "name": "分发权限请求",
+      "summary": "从 toolUse 提取路径并委派至对应的文件或兜底权限对话框。",
+      "tags": ["permission", "dispatch"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/components/permissions/FilesystemPermissionRequest/FilesystemPermissionRequest.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:file-write-permission:show-diff",
+      "type": "step",
+      "name": "展示写入 diff",
+      "summary": "读取原文件内容并通过 FilePermissionDialog 展示写入 diff 供用户审阅。",
+      "tags": ["diff", "file-write"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/components/permissions/FileWritePermissionRequest/FileWritePermissionRequest.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:file-write-permission:record-decision",
+      "type": "step",
+      "name": "记录用户决策",
+      "summary": "封装接受/拒绝处理器（一次性、会话级、拒绝），记录分析事件并更新权限上下文。",
+      "tags": ["decision", "permission"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/components/permissions/FilePermissionDialog/usePermissionHandler.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:run-bash-tool:classify-command",
+      "type": "step",
+      "name": "命令分类与只读判定",
+      "summary": "判定命令是否只读并按操作类型分类，用于 sandbox/只读模式放行。",
+      "tags": ["classify", "read-only"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/tools/BashTool/readOnlyValidation.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:run-bash-tool:parse-sed-edit",
+      "type": "step",
+      "name": "解析 sed 编辑",
+      "summary": "解析 sed in-place 编辑命令并应用替换，使 sed 文件修改纳入统一的文件编辑/权限流程。",
+      "tags": ["sed", "edit"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/tools/BashTool/sedEditParser.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:run-bash-tool:execute-shell",
+      "type": "step",
+      "name": "执行 shell 并渲染",
+      "summary": "在 sandbox 中执行 shell 命令并渲染进度、结果与沙箱违规警告。",
+      "tags": ["shell", "sandbox"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/tools/BashTool/BashTool.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:connect-mcp-server:add-server",
+      "type": "step",
+      "name": "注册 MCP server",
+      "summary": "解析参数并将 stdio/SSE/HTTP 等传输类型的 MCP server 添加到指定 scope 的配置中。",
+      "tags": ["mcp", "register"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/commands/mcp/addCommand.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:connect-mcp-server:oauth-auth",
+      "type": "step",
+      "name": "MCP OAuth 鉴权",
+      "summary": "实现 OAuth 发现、授权流程、token 撤销与持久化、step-up 检测及凭证提供者。",
+      "tags": ["mcp", "oauth"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/services/mcp/auth.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:connect-mcp-server:monitor-status",
+      "type": "step",
+      "name": "监控连通性",
+      "summary": "监控各 MCP server 的连通性并据此生成连接相关通知。",
+      "tags": ["mcp", "connectivity"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/hooks/notifs/useMcpConnectivityStatus.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:search-codebase:run-grep",
+      "type": "step",
+      "name": "执行 Grep 搜索",
+      "summary": "Grep 工具按模式匹配内容，汇总搜索结果摘要并展示调用、结果与错误。",
+      "tags": ["grep", "search"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/tools/GrepTool/UI.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:search-codebase:run-glob",
+      "type": "step",
+      "name": "执行 Glob 匹配",
+      "summary": "Glob 工具按 glob 模式匹配文件路径。",
+      "tags": ["glob", "search"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/tools/GlobTool/prompt.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:dispatch-slash-command:parse",
+      "type": "step",
+      "name": "解析命令与参数",
+      "summary": "解析 slash command 文本，拆分出命令名与参数。",
+      "tags": ["parse", "slash-command"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/utils/slashCommandParsing.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:dispatch-slash-command:execute",
+      "type": "step",
+      "name": "查找并执行命令",
+      "summary": "查找命令并执行（含 forked 执行），生成对应消息流。",
+      "tags": ["execute", "command"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/processUserInput/processSlashCommand.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:spawn-subagent-task:create-task",
+      "type": "step",
+      "name": "创建任务",
+      "summary": "TaskCreate 工具在任务系统中创建新任务并触发相应 hook 与 teammate 通知。",
+      "tags": ["task", "create"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/tools/TaskCreateTool/TaskCreateTool.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:spawn-subagent-task:register-agent",
+      "type": "step",
+      "name": "注册本地 agent",
+      "summary": "注册前台/后台子 agent，跟踪进度、排队通知并管理生命周期收尾。",
+      "tags": ["agent", "register"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/tasks/LocalAgentTask/LocalAgentTask.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:spawn-subagent-task:await-output",
+      "type": "step",
+      "name": "等待任务输出",
+      "summary": "TaskOutput 工具轮询等待任务完成并获取/渲染其输出结果。",
+      "tags": ["task-output", "await"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/tools/TaskOutputTool/TaskOutputTool.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:remote-session-bridge:check-preconditions",
+      "type": "step",
+      "name": "校验远程前置条件",
+      "summary": "校验 Claude.ai 登录、git 仓库与远端、GitHub App 安装与 token 同步、远程环境可用性等前置条件。",
+      "tags": ["precondition", "remote"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/background/remote/preconditions.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:remote-session-bridge:open-websocket",
+      "type": "step",
+      "name": "建立 WebSocket 连接",
+      "summary": "经 SessionsWebSocket 建立与远程 sessions 服务的连接，处理心跳、控制请求与自动重连。",
+      "tags": ["websocket", "remote"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/remote/SessionsWebSocket.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:remote-session-bridge:relay-permission",
+      "type": "step",
+      "name": "中继权限请求",
+      "summary": "在远程会话中构造合成 assistant 消息与工具占位，桥接远程权限请求到本地工具系统。",
+      "tags": ["permission", "relay"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/remote/remotePermissionBridge.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:compact-conversation:trigger-compact",
+      "type": "step",
+      "name": "触发压缩",
+      "summary": "/compact 命令注册包装触发会话历史压缩，并依赖运行环境判定。",
+      "tags": ["compact", "trigger"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/commands/compact/index.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:compact-conversation:show-summary",
+      "type": "step",
+      "name": "展示压缩摘要",
+      "summary": "在 REPL 中展示对话压缩摘要并关联消息响应渲染。",
+      "tags": ["summary", "ui"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/components/CompactSummary.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:sync-team-memory:watch-changes",
+      "type": "step",
+      "name": "监听记忆变更",
+      "summary": "监听本地记忆文件变更并按计划触发推送同步，含失败处理与防抖。",
+      "tags": ["watch", "memory"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/teamMemorySync/watcher.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:sync-team-memory:scan-secrets",
+      "type": "step",
+      "name": "密钥扫描脱敏",
+      "summary": "同步前检测并按规则标签脱敏内容中的敏感凭证。",
+      "tags": ["secret-scan", "redact"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/teamMemorySync/secretScanner.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:sync-team-memory:push-pull",
+      "type": "step",
+      "name": "双向同步条目",
+      "summary": "实现本地与远程记忆条目的拉取、推送与增量批处理的双向同步。",
+      "tags": ["sync", "memory"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/teamMemorySync/index.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:manage-plugins:browse-marketplace",
+      "type": "step",
+      "name": "浏览 marketplace",
+      "summary": "浏览 marketplace 中可用插件的交互式界面，支持分页、搜索、选择并查看详情。",
+      "tags": ["marketplace", "browse"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/commands/plugin/BrowseMarketplace.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:manage-plugins:trust-warning",
+      "type": "step",
+      "name": "展示信任警告",
+      "summary": "安装第三方插件前向用户展示安全风险提醒。",
+      "tags": ["trust", "security"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/commands/plugin/PluginTrustWarning.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:manage-plugins:load-integrations",
+      "type": "step",
+      "name": "加载插件集成",
+      "summary": "启用插件并加载其 agents、commands、hooks、MCP 与 LSP 集成，同步到应用状态。",
+      "tags": ["plugin", "integration"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/hooks/useManagePlugins.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:oauth-login:generate-pkce",
+      "type": "step",
+      "name": "生成 PKCE 参数",
+      "summary": "生成 OAuth code verifier、code challenge 与 state 随机值。",
+      "tags": ["pkce", "crypto"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/services/oauth/crypto.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:oauth-login:receive-code",
+      "type": "step",
+      "name": "接收授权码",
+      "summary": "本地 HTTP 监听器在 OAuth 回调端口接收授权码重定向并完成授权流程。",
+      "tags": ["oauth", "callback"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/oauth/auth-code-listener.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:oauth-login:exchange-token",
+      "type": "step",
+      "name": "交换令牌",
+      "summary": "OAuth 客户端构建授权 URL 并完成令牌交换/刷新及 API key 创建。",
+      "tags": ["token", "exchange"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/services/oauth/client.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:oauth-login:orchestrate-login",
+      "type": "step",
+      "name": "编排登录流程",
+      "summary": "/login 编排 OAuth 登录、可信设备绑定、策略限制与受管设置检查并渲染登录对话框。",
+      "tags": ["login", "orchestrate"],
+      "complexity": "complex",
+      "filePath": "restored-src/src/commands/login/login.tsx",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:migrate-settings:migrate-autoupdates",
+      "type": "step",
+      "name": "迁移 autoUpdates",
+      "summary": "将旧的 autoUpdates 配置项迁移到新的 settings 文件中。",
+      "tags": ["migration", "settings"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/migrations/migrateAutoUpdatesToSettings.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:migrate-settings:migrate-mcp",
+      "type": "step",
+      "name": "迁移 MCP 配置",
+      "summary": "将 enableAllProjectMcpServers 旧配置迁移并整合进 settings 文件。",
+      "tags": ["migration", "mcp"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/migrations/migrateEnableAllProjectMcpServersToSettings.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:install-github-app:choose-repo",
+      "type": "step",
+      "name": "选择目标仓库",
+      "summary": "向导步骤让用户输入或选择目标 GitHub 仓库。",
+      "tags": ["github", "repo"],
+      "complexity": "simple",
+      "filePath": "restored-src/src/commands/install-github-app/ChooseRepoStep.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:install-github-app:oauth-flow",
+      "type": "step",
+      "name": "GitHub OAuth 授权",
+      "summary": "向导的 OAuth 流程步骤处理浏览器 OAuth 授权、轮询与 token 获取。",
+      "tags": ["github", "oauth"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/commands/install-github-app/OAuthFlowStep.tsx",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:install-github-app:setup-actions",
+      "type": "step",
+      "name": "配置 Actions workflow",
+      "summary": "创建 workflow 文件并通过 gh CLI 设置仓库 secret，支持 API key 与 OAuth token。",
+      "tags": ["github", "actions"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/commands/install-github-app/setupGitHubActions.ts",
+      "lineRange": [0, 0]
+    },
+
+    {
+      "id": "step:inspect-git-status:locate-root",
+      "type": "step",
+      "name": "定位仓库与查询状态",
+      "summary": "git 门面封装仓库根定位、分支/HEAD/remote 查询、状态检测与 stash 等能力。",
+      "tags": ["git", "repo"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/git.ts",
+      "lineRange": [0, 0]
+    },
+    {
+      "id": "step:inspect-git-status:read-git-fs",
+      "type": "step",
+      "name": "读取 .git 文件系统",
+      "summary": "直接读取 .git 文件系统获取 HEAD/ref/remote/分支信息，并经 fs.watch 在变更时失效缓存。",
+      "tags": ["git", "filesystem"],
+      "complexity": "moderate",
+      "filePath": "restored-src/src/utils/git/gitFilesystem.ts",
+      "lineRange": [0, 0]
+    }
+  ],
+  "edges": [
+    { "source": "domain:repl-conversation", "target": "flow:start-repl-session", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:repl-conversation", "target": "flow:resume-conversation", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:repl-conversation", "target": "flow:submit-user-prompt", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:agent-loop", "target": "flow:agent-query-turn", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:agent-loop", "target": "flow:execute-tool-call", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:agent-loop", "target": "flow:turn-stop-hooks", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:permission-security", "target": "flow:authorize-bash-command", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:permission-security", "target": "flow:file-write-permission", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:tool-ecosystem", "target": "flow:run-bash-tool", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:tool-ecosystem", "target": "flow:connect-mcp-server", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:tool-ecosystem", "target": "flow:search-codebase", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:slash-commands", "target": "flow:dispatch-slash-command", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:multi-agent-remote", "target": "flow:spawn-subagent-task", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:multi-agent-remote", "target": "flow:remote-session-bridge", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:context-management", "target": "flow:compact-conversation", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:context-management", "target": "flow:sync-team-memory", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:plugin-skill", "target": "flow:manage-plugins", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:auth-config", "target": "flow:oauth-login", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:auth-config", "target": "flow:migrate-settings", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:git-workflow", "target": "flow:install-github-app", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+    { "source": "domain:git-workflow", "target": "flow:inspect-git-status", "type": "contains_flow", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:start-repl-session", "target": "step:start-repl-session:parse-args", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:start-repl-session", "target": "step:start-repl-session:load-settings-migrate", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:start-repl-session", "target": "step:start-repl-session:prefetch-context", "type": "flow_step", "direction": "forward", "weight": 0.8 },
+    { "source": "flow:start-repl-session", "target": "step:start-repl-session:launch-repl", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:resume-conversation", "target": "step:resume-conversation:list-sessions", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:resume-conversation", "target": "step:resume-conversation:deserialize-messages", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:resume-conversation", "target": "step:resume-conversation:rebuild-state", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:submit-user-prompt", "target": "step:submit-user-prompt:detect-mode", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:submit-user-prompt", "target": "step:submit-user-prompt:route-input", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:agent-query-turn", "target": "step:agent-query-turn:submit-messages", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:agent-query-turn", "target": "step:agent-query-turn:parse-tool-uses", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:agent-query-turn", "target": "step:agent-query-turn:feed-tool-results", "type": "flow_step", "direction": "forward", "weight": 0.8 },
+    { "source": "flow:agent-query-turn", "target": "step:agent-query-turn:accumulate-usage", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:execute-tool-call", "target": "step:execute-tool-call:check-permission", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:execute-tool-call", "target": "step:execute-tool-call:invoke-tool", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:execute-tool-call", "target": "step:execute-tool-call:handle-errors", "type": "flow_step", "direction": "forward", "weight": 0.8 },
+    { "source": "flow:execute-tool-call", "target": "step:execute-tool-call:emit-telemetry", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:turn-stop-hooks", "target": "step:turn-stop-hooks:extract-memory", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:turn-stop-hooks", "target": "step:turn-stop-hooks:auto-dream", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:turn-stop-hooks", "target": "step:turn-stop-hooks:suggest-prompt", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:authorize-bash-command", "target": "step:authorize-bash-command:mode-validation", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:authorize-bash-command", "target": "step:authorize-bash-command:security-check", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:authorize-bash-command", "target": "step:authorize-bash-command:rule-match", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:file-write-permission", "target": "step:file-write-permission:dispatch-request", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:file-write-permission", "target": "step:file-write-permission:show-diff", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:file-write-permission", "target": "step:file-write-permission:record-decision", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:run-bash-tool", "target": "step:run-bash-tool:classify-command", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:run-bash-tool", "target": "step:run-bash-tool:parse-sed-edit", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:run-bash-tool", "target": "step:run-bash-tool:execute-shell", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:connect-mcp-server", "target": "step:connect-mcp-server:add-server", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:connect-mcp-server", "target": "step:connect-mcp-server:oauth-auth", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:connect-mcp-server", "target": "step:connect-mcp-server:monitor-status", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:search-codebase", "target": "step:search-codebase:run-grep", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:search-codebase", "target": "step:search-codebase:run-glob", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:dispatch-slash-command", "target": "step:dispatch-slash-command:parse", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:dispatch-slash-command", "target": "step:dispatch-slash-command:execute", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:spawn-subagent-task", "target": "step:spawn-subagent-task:create-task", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:spawn-subagent-task", "target": "step:spawn-subagent-task:register-agent", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:spawn-subagent-task", "target": "step:spawn-subagent-task:await-output", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:remote-session-bridge", "target": "step:remote-session-bridge:check-preconditions", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:remote-session-bridge", "target": "step:remote-session-bridge:open-websocket", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:remote-session-bridge", "target": "step:remote-session-bridge:relay-permission", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:compact-conversation", "target": "step:compact-conversation:trigger-compact", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:compact-conversation", "target": "step:compact-conversation:show-summary", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:sync-team-memory", "target": "step:sync-team-memory:watch-changes", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:sync-team-memory", "target": "step:sync-team-memory:scan-secrets", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:sync-team-memory", "target": "step:sync-team-memory:push-pull", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:manage-plugins", "target": "step:manage-plugins:browse-marketplace", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:manage-plugins", "target": "step:manage-plugins:trust-warning", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:manage-plugins", "target": "step:manage-plugins:load-integrations", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:oauth-login", "target": "step:oauth-login:generate-pkce", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:oauth-login", "target": "step:oauth-login:receive-code", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:oauth-login", "target": "step:oauth-login:exchange-token", "type": "flow_step", "direction": "forward", "weight": 0.8 },
+    { "source": "flow:oauth-login", "target": "step:oauth-login:orchestrate-login", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:migrate-settings", "target": "step:migrate-settings:migrate-autoupdates", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:migrate-settings", "target": "step:migrate-settings:migrate-mcp", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "flow:install-github-app", "target": "step:install-github-app:choose-repo", "type": "flow_step", "direction": "forward", "weight": 0.3 },
+    { "source": "flow:install-github-app", "target": "step:install-github-app:oauth-flow", "type": "flow_step", "direction": "forward", "weight": 0.6 },
+    { "source": "flow:install-github-app", "target": "step:install-github-app:setup-actions", "type": "flow_step", "direction": "forward", "weight": 0.9 },
+
+    { "source": "flow:inspect-git-status", "target": "step:inspect-git-status:locate-root", "type": "flow_step", "direction": "forward", "weight": 0.5 },
+    { "source": "flow:inspect-git-status", "target": "step:inspect-git-status:read-git-fs", "type": "flow_step", "direction": "forward", "weight": 1.0 },
+
+    { "source": "domain:repl-conversation", "target": "domain:agent-loop", "type": "cross_domain", "direction": "forward", "weight": 0.8, "description": "REPL 将用户 prompt 提交给 Agent 主循环驱动对话与工具执行" },
+    { "source": "domain:repl-conversation", "target": "domain:slash-commands", "type": "cross_domain", "direction": "forward", "weight": 0.7, "description": "REPL 将以 / 开头的输入分发给 Slash 命令系统解析执行" },
+    { "source": "domain:repl-conversation", "target": "domain:auth-config", "type": "cross_domain", "direction": "forward", "weight": 0.6, "description": "REPL 启动依赖认证与配置域提供的登录态与 settings" },
+    { "source": "domain:agent-loop", "target": "domain:tool-ecosystem", "type": "cross_domain", "direction": "forward", "weight": 0.9, "description": "Agent 主循环调度并执行工具生态中的 Bash/文件/搜索/MCP 工具" },
+    { "source": "domain:agent-loop", "target": "domain:permission-security", "type": "cross_domain", "direction": "forward", "weight": 0.8, "description": "每次工具执行前委托权限与安全域做授权判定与安全校验" },
+    { "source": "domain:agent-loop", "target": "domain:context-management", "type": "cross_domain", "direction": "forward", "weight": 0.6, "description": "turn 收尾触发记忆提取，上下文超限时触发 compact 压缩" },
+    { "source": "domain:agent-loop", "target": "domain:multi-agent-remote", "type": "cross_domain", "direction": "forward", "weight": 0.6, "description": "复用主循环驱动每个本地/远程子 agent 的对话" },
+    { "source": "domain:slash-commands", "target": "domain:auth-config", "type": "cross_domain", "direction": "forward", "weight": 0.5, "description": "/login /logout 命令委托认证与配置域处理身份认证" },
+    { "source": "domain:slash-commands", "target": "domain:git-workflow", "type": "cross_domain", "direction": "forward", "weight": 0.5, "description": "/install-github-app 等命令驱动 git 工作流域完成 GitHub 集成" },
+    { "source": "domain:tool-ecosystem", "target": "domain:auth-config", "type": "cross_domain", "direction": "forward", "weight": 0.6, "description": "MCP server 接入依赖认证与配置域提供的 OAuth 鉴权" },
+    { "source": "domain:plugin-skill", "target": "domain:slash-commands", "type": "cross_domain", "direction": "forward", "weight": 0.5, "description": "插件与内置 skill 注入的命令进入 Slash 命令系统域" },
+    { "source": "domain:plugin-skill", "target": "domain:tool-ecosystem", "type": "cross_domain", "direction": "forward", "weight": 0.5, "description": "插件提供的 MCP server 与 LSP 集成接入工具生态域" },
+    { "source": "domain:multi-agent-remote", "target": "domain:permission-security", "type": "cross_domain", "direction": "forward", "weight": 0.6, "description": "远程会话与 coordinator 模式经 bridge 中继权限请求回权限与安全域" },
+    { "source": "domain:multi-agent-remote", "target": "domain:git-workflow", "type": "cross_domain", "direction": "forward", "weight": 0.5, "description": "远程会话资格依赖 git 工作流域的仓库与 GitHub App 状态" }
+  ],
+  "layers": [],
+  "tour": []
+}

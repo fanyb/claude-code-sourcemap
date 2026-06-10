@@ -1,0 +1,22 @@
+# .understandignore — patterns for files/dirs to exclude from analysis
+# Syntax: same as .gitignore (globs, # comments, ! negation, trailing / for dirs)
+#
+# Built-in defaults (always excluded unless negated):
+#   node_modules/, .git/, dist/, build/, vendor/, *.map, *.min.js, *.lock, etc.
+#
+# --- Published npm artifact (not source — minified bundle + sourcemap) ---
+package/
+
+# --- The raw release tarball ---
+*.tgz
+
+# --- Vendored / installed deps inside the restored tree ---
+restored-src/node_modules/
+restored-src/vendor/
+
+# --- This tool's own output ---
+.understand-anything/
+
+# The reconstructed TypeScript source lives under restored-src/src/** and is
+# the focus of analysis. docs/, README.md, extract-sources.js, GEMINI.md are
+# kept as project context.
